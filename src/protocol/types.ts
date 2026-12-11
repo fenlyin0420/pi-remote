@@ -261,6 +261,12 @@ export type ClientMessage =
   // command without its `!`.
   | { type: "command_invoke"; id: string; text: string }
   | { type: "bash_exec"; id: string; command: string; exclude_from_context?: boolean; timeout_ms?: number }
+  // Kills a `bash_exec` that is still running: the Pi aborts the child process
+  // (SIGTERM, then SIGKILL if it ignores that), and the outcome lands on the
+  // tool card as its result — the same card the command reported through.
+  // `tool_call_id` is the `bash_<bash_exec id>` the card carries. Idempotent:
+  // a cancel that arrives after the command finished is a no-op ack.
+  | { type: "bash_cancel"; id: string; tool_call_id: string }
   | { type: "list_commands"; id: string }
   // Plan/57 — interactive extension prompt response (ask_user via pi-ask).
   // Mirrors RpcExtensionUIResponse; the optional `ask` envelope carries
@@ -609,6 +615,7 @@ export type ActionName =
   | "room_delete"
   | "command_invoke"
   | "bash_exec"
+  | "bash_cancel"
   | "list_commands"
   | "session_list"
   | "session_switch";

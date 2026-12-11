@@ -5721,6 +5721,10 @@ export function _routeClientMessageFrom(sender, msg, ctx) {
         void _handleBashExec(sender, msg, ctx);
         return;
     }
+    if (msg.type === "bash_cancel") {
+        _handleBashCancel(sender, msg);
+        return;
+    }
     if (msg.type === "list_commands") {
         _handleListCommands(sender, msg);
         return;
@@ -6227,6 +6231,12 @@ const BASH_DEFAULT_TIMEOUT_MS = 120_000;
  *  with the whole session, so an accidental `cat` of a huge file must not
  *  starve it. */
 export const BASH_OUTPUT_MAX_CHARS = 64_000;
+/** Running `bash_exec` children by tool call id, so a `bash_cancel` from the
+ *  phone can abort one while it runs. Registered before `pi.exec` starts and
+ *  released when it settles — the abort signal makes `pi.exec` resolve with
+ *  `killed: true`, which flows through the normal result path (tool card,
+ *  message buffer, model context) instead of a special cancel outcome. */
+const _runningBash = new Map();
 /** Splits "/name some args" into its parts. Null when the text isn't a slash
  *  command, is a bare "/", or carries no name at all. Exported for tests. */
 export function _splitSlashCommand(text) {
@@ -6421,11 +6431,20 @@ async function _handleBashExec(sender, msg, ctx) {
         timestamp: startedAt,
         content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command } }],
     });
+    // Ack as "dispatched", the same contract `command_invoke` uses: the command
+    // runs async and its outcome arrives as the tool card's result. Waiting for
+    // the completion instead made every command over the app's 15s action
+    // timeout pop a `timeout` toast while the command kept running happily —
+    // the card was always the real channel, the ack only ever said "accepted".
+    sender.send({ type: "action_ok", in_reply_to: msg.id, action: "bash_exec" });
+    const controller = new AbortController();
+    _runningBash.set(toolCallId, controller);
     try {
         const { shell, args } = getShellConfig();
         const result = await pi.exec(shell, [...args, command], {
             cwd,
             timeout: msg.timeout_ms ?? BASH_DEFAULT_TIMEOUT_MS,
+            signal: controller.signal,
         });
         const text = _formatBashResult(result.stdout, result.stderr, result.code, result.killed);
         // `killed` is the only failure the CARD reports: a non-zero exit still
@@ -6455,13 +6474,26 @@ async function _handleBashExec(sender, msg, ctx) {
                 // Context injection is best-effort; the user still gets the card.
             }
         }
-        sender.send({ type: "action_ok", in_reply_to: msg.id, action: "bash_exec" });
     }
     catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         _broadcastToActive({ type: "tool_result", tool_call_id: toolCallId, error: detail });
         fail(detail);
     }
+    finally {
+        _runningBash.delete(toolCallId);
+    }
+}
+/**
+ * `bash_cancel` — the phone's stop button on a running `bash` card. Aborts the
+ * child process; `pi.exec` then resolves with `killed: true` and the normal
+ * result path reports it on the card (`[killed]` + whatever it printed before
+ * dying). Unknown id → the command already finished (or never started): a
+ * no-op ack, since a late tap on a done card must not surface an error.
+ */
+function _handleBashCancel(sender, msg) {
+    _runningBash.get(msg.tool_call_id)?.abort();
+    sender.send({ type: "action_ok", in_reply_to: msg.id, action: "bash_cancel" });
 }
 /**
  * `command_invoke` — the phone's `/slash`. See the section comment above for

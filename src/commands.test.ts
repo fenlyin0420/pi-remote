@@ -647,6 +647,77 @@ describe("bash_exec", () => {
       error: "no Pi session bound yet",
     });
   });
+
+  test("the ack says dispatched, not completed — a slow command does not wait", async () => {
+    // The app's action timeout is 15s; a command may run for minutes. The ack
+    // must land before the exec settles, or every slow command pops a false
+    // `timeout` toast while it keeps running happily.
+    let settle: ((r: { stdout: string; stderr: string; code: number; killed: boolean }) => void) | null = null;
+    const pi = makePi({
+      exec: vi.fn(() => new Promise((resolve) => { settle = resolve; })),
+    });
+    _setPiForTest(pi);
+    const sender = makeSender();
+    route({ type: "bash_exec", id: "b8", command: "sleep 999" }, sender);
+    await vi.waitFor(() => expect(sender.sent).toHaveLength(1));
+    expect(sender.last()).toMatchObject({ type: "action_ok", action: "bash_exec" });
+    // The command is still running — nothing else may have been sent to it.
+    expect(pi.exec).toHaveBeenCalled();
+    settle!({ stdout: "late", stderr: "", code: 0, killed: false });
+  });
+});
+
+// ── bash_cancel ──────────────────────────────────────────────────────────────
+
+describe("bash_cancel", () => {
+  test("aborts a running command and the card reports it killed", async () => {
+    const pi = makePi({
+      exec: vi.fn(
+        (
+          _cmd: string,
+          _args: string[],
+          opts: { signal?: AbortSignal },
+        ) =>
+          new Promise((resolve) => {
+            opts.signal?.addEventListener("abort", () =>
+              resolve({ stdout: "partial", stderr: "", code: 143, killed: true }),
+            );
+          }),
+      ),
+    });
+    _setPiForTest(pi);
+    const sender = makeSender();
+    route({ type: "bash_exec", id: "b1", command: "sleep 999" }, sender);
+    await vi.waitFor(() => expect(pi.exec).toHaveBeenCalled());
+
+    route({ type: "bash_cancel", id: "c1", tool_call_id: "bash_b1" }, sender);
+    await vi.waitFor(() =>
+      expect(sender.last()).toMatchObject({ type: "action_ok", action: "bash_cancel" }),
+    );
+
+    // The abort resolves the exec with `killed: true`, and the normal result
+    // path reports it: the card's tool result and the model's context entry.
+    const buffer = _getMessageBufferForTest() as Array<Record<string, unknown>>;
+    expect(buffer[1]).toMatchObject({
+      isError: true,
+      content: "partial\n[killed]",
+    });
+  });
+
+  test("a cancel for a command that already finished is a no-op ack", async () => {
+    const pi = makePi();
+    _setPiForTest(pi);
+    const sender = makeSender();
+    route({ type: "bash_exec", id: "b2", command: "ls" }, sender);
+    await vi.waitFor(() =>
+      expect(sender.last()).toMatchObject({ type: "action_ok", action: "bash_exec" }),
+    );
+
+    route({ type: "bash_cancel", id: "c2", tool_call_id: "bash_b2" }, sender);
+    await vi.waitFor(() =>
+      expect(sender.last()).toMatchObject({ type: "action_ok", action: "bash_cancel" }),
+    );
+  });
 });
 
 // ── session picker (plan/59) ─────────────────────────────────────────────────
