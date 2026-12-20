@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { getCapabilities, setCapabilities } from "@earendil-works/pi-tui";
 import { _resetModelRegistryForTests } from "./actions/registry.js";
 import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ConnectOptions, RoomMetaUpdateFrame } from "./transport/relay_client.js";
 
 const _convertToPngMock = vi.hoisted(() => vi.fn(async () => null));
 
@@ -7141,10 +7142,10 @@ describe("model meta", () => {
     await stop("", makeMockCtx());
   });
 
-  test("hello carries `model` in room_meta when ctx.model is set", async () => {
-    const capturedOpts: Array<{ roomMeta?: { model?: string; name?: string; cwd?: string } }> = [];
+  test("hello carries the display name and SDK identity in room_meta", async () => {
+    const capturedOpts: ConnectOptions[] = [];
     _defaultConnectImpl = async (opts?: unknown) => {
-      capturedOpts.push(opts as { roomMeta?: { model?: string; name?: string; cwd?: string } });
+      capturedOpts.push(opts as ConnectOptions);
     };
 
     captureHandler("remote-pi");
@@ -7152,36 +7153,31 @@ describe("model meta", () => {
       ui: { notify: vi.fn() },
       cwd: "/tmp/remote-pi-model-test",
       abort: vi.fn(),
-      model: { id: "claude-sonnet-4-5", name: "claude-sonnet-4.5" },
+      model: { id: "claude-sonnet-4-5", name: "claude-sonnet-4.5", provider: "anthropic" },
     } as unknown as ReturnType<typeof makeMockCtx>;
     await _connectForTest(ctx);
 
     expect(capturedOpts).toHaveLength(1);
-    expect(capturedOpts[0]!.roomMeta?.model).toBe("claude-sonnet-4.5");
+    expect(capturedOpts[0]!.roomMeta).toMatchObject({
+      model: "claude-sonnet-4.5", model_provider: "anthropic", model_id: "claude-sonnet-4-5",
+    });
     expect(capturedOpts[0]!.roomMeta?.name).toBeTruthy();
     expect(capturedOpts[0]!.roomMeta?.cwd).toBe("/tmp/remote-pi-model-test");
   });
 
-  test("hello carries `model` from ctx.model (daemon path)", async () => {
-    const capturedOpts: Array<{ roomMeta?: { model?: string } }> = [];
-    _defaultConnectImpl = async (opts?: unknown) => {
-      capturedOpts.push(opts as { roomMeta?: { model?: string } });
-    };
+  test("headless hello retains the model from the fresh session_start context", async () => {
+    const ctx = makeMockCtx("/tmp/remote-pi-daemon-model");
+    captureEventHandler("session_start")({ type: "session_start" }, {
+      ...ctx,
+      model: { id: "claude-opus-4-8", name: "claude-opus-4.8", provider: "anthropic" },
+    } as never);
+    await _startRelayForTest(ctx);
 
-    captureHandler("remote-pi");
-    // A headless daemon never fires model_select and has no `ctx.model`, but
-    // its session resolved a model that ctx.model exposes — the fix
-    // seeds room_meta from there so the app no longer shows "unknown".
-    const ctx = {
-      ui: { notify: vi.fn() },
-      cwd: "/tmp/remote-pi-daemon-model",
-      abort: vi.fn(),
-      model: { id: "claude-opus-4-8", name: "claude-opus-4.8" },
-    } as unknown as ReturnType<typeof makeMockCtx>;
-    await _connectForTest(ctx);
-
-    expect(capturedOpts).toHaveLength(1);
-    expect(capturedOpts[0]!.roomMeta?.model).toBe("claude-opus-4.8");
+    expect(relayRef.current!.connect).toHaveBeenCalledWith(expect.objectContaining({
+      roomMeta: expect.objectContaining({
+        model: "claude-opus-4.8", model_provider: "anthropic", model_id: "claude-opus-4-8",
+      }),
+    }));
   });
 
   test("hello omits `model` when ctx has none AND no default is configured", async () => {
@@ -7230,7 +7226,9 @@ describe("model meta", () => {
 
       expect(capturedOpts).toHaveLength(1);
       // The test registry won't know "acme-model-zzz" → falls back to the id.
-      expect(capturedOpts[0]!.roomMeta?.model).toBe("acme-model-zzz");
+      expect(capturedOpts[0]!.roomMeta).toMatchObject({
+        model: "acme-model-zzz", model_provider: "acme", model_id: "acme-model-zzz",
+      });
     } finally {
       if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
       else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
@@ -7337,7 +7335,9 @@ describe("model meta", () => {
         .map((c) => c[0] as { type: string; meta?: { model?: string } })
         .filter((f) => f.type === "room_meta_update" && f.meta?.model !== undefined);
       expect(updates).toHaveLength(1);
-      expect(updates[0]!.meta?.model).toBe("TestModel");
+      expect(updates[0]!.meta).toEqual({
+        model: "TestModel", model_provider: "test-provider", model_id: "test-model.gguf",
+      });
     } finally {
       _setThrowawayRegistryFactoryForTest(null);
     }
@@ -7351,7 +7351,7 @@ describe("model meta", () => {
     onTurnStart(
       { type: "turn_start", turnIndex: 0, timestamp: 0 },
       {
-        model: { name: "LiveModel", id: "live-id" },
+        model: { name: "LiveModel", id: "live-id", provider: "live-provider" },
         sessionManager: {
           getBranch: () => [
             { type: "model_change", provider: "test-provider", modelId: "test-model.gguf" },
@@ -7364,7 +7364,9 @@ describe("model meta", () => {
       .map((c) => c[0] as { type: string; meta?: { model?: string } })
       .filter((f) => f.type === "room_meta_update" && f.meta?.model !== undefined);
     expect(updates).toHaveLength(1);
-    expect(updates[0]!.meta?.model).toBe("LiveModel");
+    expect(updates[0]!.meta).toEqual({
+      model: "LiveModel", model_provider: "live-provider", model_id: "live-id",
+    });
   });
 
   test("1.5.30: pair re-publishes the room model to the pairing app", async () => {
@@ -7374,7 +7376,7 @@ describe("model meta", () => {
     captureHandler("remote-pi");
     await _connectForTest({
       ...makeMockCtx("/tmp/remote-pi-pair-model"),
-      model: { name: "TestModel", id: "test-model.gguf" },
+      model: { name: "TestModel", id: "test-model.gguf", provider: "pair-test" },
     });
 
     relayRef.current!.emit("message", makeInnerLine(APP_PEER_ID, {
@@ -7392,7 +7394,9 @@ describe("model meta", () => {
         const sent = relayRef.current!.sendControl.mock.calls
           .map((c) => c[0] as { type: string; meta?: { model?: string } })
           .filter((f) => f.type === "room_meta_update" && f.meta?.model !== undefined);
-        expect(sent.some((f) => f.meta?.model === "TestModel")).toBe(true);
+        expect(sent.at(-1)?.meta).toEqual({
+          model: "TestModel", model_provider: "pair-test", model_id: "test-model.gguf",
+        });
       },
       { timeout: 2000 },
     );
@@ -7455,7 +7459,7 @@ describe("model meta", () => {
       .map((c) => c[0] as { type: string; meta?: { model?: string } })
       .filter((f) => f.type === "room_meta_update");
     expect(updates).toHaveLength(1);
-    expect(updates[0]!.meta?.model).toBe("internal-fallback-id");
+    expect(updates[0]!.meta).toEqual({ model: "internal-fallback-id" });
   });
 
   test("model_select with no model (undefined) is silently ignored", async () => {
@@ -7506,40 +7510,48 @@ describe("model meta", () => {
     }
   });
 
-  test("reconnect after model_select carries the updated model in room_meta", async () => {
+  test("a provider-only change is published and retained in the reconnect hello", async () => {
     vi.useFakeTimers();
     try {
-      const capturedOpts: Array<{ roomMeta?: { model?: string } }> = [];
-      _defaultConnectImpl = async (opts?: unknown) => {
-        capturedOpts.push(opts as { roomMeta?: { model?: string } });
-      };
-
-      captureHandler("remote-pi");
-      const ctx = {
-        ui: { notify: vi.fn() },
-        cwd: "/tmp/remote-pi-reconnect-model",
-        abort: vi.fn(),
-        model: { id: "claude-sonnet-4-5", name: "claude-sonnet-4.5" },
-      } as unknown as ReturnType<typeof makeMockCtx>;
-      await _connectForTest(ctx);
-
-      // User switches model
       const onModelSelect = captureEventHandler("model_select");
-      onModelSelect({
-        type: "model_select",
-        model: { id: "gpt-4o-2024-08-06", name: "gpt-4o" },
-      });
+      const model = { id: "shared-id", name: "Shared name", provider: "first" };
+      await _startRelayForTest({ ...makeMockCtx("/tmp/remote-pi-reconnect-model"), model });
+      const initial = relayRef.current!;
+      const update = { model: "Shared name", model_id: "shared-id", model_provider: "second" };
+      onModelSelect({ type: "model_select", model: { ...model, provider: "second" } });
 
-      // Relay drops → reconnect uses the NEW model in its hello
-      relayInstances[0]!.emit("close");
+      expect(initial.sendControl).toHaveBeenCalledWith(expect.objectContaining({
+        type: "room_meta_update", meta: update,
+      }));
+      initial.emit("close");
       await vi.advanceTimersByTimeAsync(1_000);
 
-      expect(capturedOpts).toHaveLength(2);
-      expect(capturedOpts[0]!.roomMeta?.model).toBe("claude-sonnet-4.5");  // initial
-      expect(capturedOpts[1]!.roomMeta?.model).toBe("gpt-4o");             // post-switch
+      expect(relayRef.current).not.toBe(initial);
+      expect(relayRef.current!.connect).toHaveBeenCalledWith(expect.objectContaining({
+        roomMeta: expect.objectContaining(update),
+      }));
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("a provider-only change during hello auth is published when the connection opens", async () => {
+    const hello = deferred<void>();
+    _defaultConnectImpl = () => hello.promise;
+    const onModelSelect = captureEventHandler("model_select");
+    const model = { id: "shared-id", name: "Shared name", provider: "first" };
+    const start = _startRelayForTest({ ...makeMockCtx("/tmp/remote-pi-hello-model"), model });
+    try {
+      await vi.waitFor(() => expect(relayRef.current?.connect).toHaveBeenCalledOnce());
+      onModelSelect({ type: "model_select", model: { ...model, provider: "second" } });
+    } finally {
+      hello.resolve();
+      await start;
+    }
+    expect(relayRef.current!.sendControl).toHaveBeenCalledWith(expect.objectContaining({
+      type: "room_meta_update",
+      meta: { model: "Shared name", model_id: "shared-id", model_provider: "second" },
+    }));
   });
 
   test("1.5.31: thinking_set publishes the SDK's clamped read-back", async () => {
@@ -7578,7 +7590,7 @@ describe("model meta", () => {
         cwd: "/tmp/remote-pi-session-replace-model",
         abort: vi.fn(),
         compact: vi.fn(),
-        model: { id: "new-model-id", name: "NewModel" },
+        model: { id: "new-model-id", name: "NewModel", provider: "new-provider" },
         sessionManager: {
           getSessionFile: () => "/tmp/new-session.jsonl",
           getBranch: () => [],
@@ -7589,7 +7601,45 @@ describe("model meta", () => {
     const updates = relayRef.current!.sendControl.mock.calls
       .map((c) => c[0] as { type: string; meta?: { model?: string } })
       .filter((f) => f.type === "room_meta_update" && f.meta?.model !== undefined);
-    expect(updates.at(-1)!.meta?.model).toBe("NewModel");
+    expect(updates.at(-1)!.meta).toEqual({
+      model: "NewModel", model_provider: "new-provider", model_id: "new-model-id",
+    });
+  });
+
+  test.each([
+    { type: "model_set", id: "switch", provider: "second", model_id: "shared-id" },
+    { type: "command_invoke", id: "switch", text: "/model second/shared-id" },
+  ] as const)("$type publishes identity without a model_select event", async (msg) => {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-model-action-"));
+    const model = { id: "shared-id", name: "Shared name", provider: "first" };
+    const target = { ...model, provider: "second" };
+    const find = vi.fn((provider: string, id: string) =>
+      provider === target.provider && id === target.id ? target : undefined);
+    const setModel = vi.fn(async () => true);
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    try {
+      const ctx = { ...makeMockCtx(cwd), model };
+      await _pairForTestWithCtx("peer-model-action", ctx);
+      _setPiForTest({ setModel, getThinkingLevel: () => "high" });
+      _setLastEventCtxForTest({ modelRegistry: { find, refresh: vi.fn(), getAvailable: () => [target] } });
+      const relay = relayRef.current!;
+      relay.sendControl.mockClear();
+
+      routeClientMessage(msg, { abort: () => undefined });
+
+      await vi.waitFor(() => {
+        const frames = relay.sendControl.mock.calls.map(([frame]) => frame as RoomMetaUpdateFrame);
+        expect(frames).toContainEqual(expect.objectContaining({
+          type: "room_meta_update",
+          meta: { model: "Shared name", model_provider: "second", model_id: "shared-id" },
+        }));
+      });
+      expect(setModel).toHaveBeenCalledWith(target);
+    } finally {
+      _setLastEventCtxForTest(null);
+      cwdSpy.mockRestore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
 

@@ -82,7 +82,13 @@ import type {
   WireCommand,
   WireModel,
 } from "./protocol/types.js";
-import { RelayClient, RoomAlreadyOpenError } from "./transport/relay_client.js";
+import {
+  RelayClient,
+  RoomAlreadyOpenError,
+  type RoomMeta,
+  type RoomMetaUpdateFrame,
+  type RoomModelMeta,
+} from "./transport/relay_client.js";
 import { PlainPeerChannel } from "./transport/peer_channel.js";
 import {
   createExtensionUiBridge,
@@ -295,8 +301,8 @@ let _myRoomId: string | null = null;   // this Pi's room id (derived from cwd)
 // open instead of starting null. The SDK fires `thinking_level_select`
 // on every change (initial load + user toggle), mirrored to room_meta
 // the same way model is — apps subscribe to one channel for both.
-let _myRoomMeta: { name: string; cwd: string; model?: string; thinking?: ThinkingLevel; working?: boolean; context?: { used: number; limit: number }; first_message?: string } | null = null;
-let _currentModel: string | undefined = undefined;  // last-known model name
+let _myRoomMeta: RoomMeta | null = null;
+let _currentModel: RoomModelMeta | undefined;
 let _currentThinking: ThinkingLevel | undefined = undefined;  // last-known thinking level
 
 /**
@@ -378,25 +384,59 @@ function _refreshSessionPeerCount(
     .catch(() => { /* older broker without list_peers — keep prior count */ });
 }
 
-/** Friendly model name for room_meta (plano 18). undefined when SDK has none yet. */
-function _currentModelName(): string | undefined {
-  return _currentModel;
+type RoomModelSource = { name?: string; provider?: string; id?: string };
+
+function _roomModelMeta(source?: RoomModelSource): RoomModelMeta | undefined {
+  const model = source?.name || source?.id;
+  if (!model) return undefined;
+  return {
+    model,
+    ...(source?.provider && source.id ? { model_provider: source.provider, model_id: source.id } : {}),
+  };
 }
 
-/**
- * Cache the active model name and fan it out to subscribed apps via a
- * `room_meta_update`. The relay push is a no-op when the room isn't up yet —
- * the next `room_meta` hello carries the cached value instead. Shared by the
- * `model_select` event and the connect/turn-start seeding, so a daemon that
- * just runs its DEFAULT model still reports it: `model_select` only fires on an
- * explicit set/cycle (never on settings load), so default-model daemons would
- * otherwise never surface their model.
- */
-function _setCurrentModel(name: string): void {
-  _currentModel = name;
-  if (_myRoomMeta) _myRoomMeta = { ..._myRoomMeta, model: name };
+/** Resolve the live model first; a headless session may only have a saved model change. */
+function _sessionRoomModel(ctx: unknown): RoomModelMeta | undefined {
+  const c = ctx as {
+    model?: RoomModelSource;
+    getModel?: () => RoomModelSource | undefined;
+    sessionManager?: { getBranch?: () => unknown[] };
+  } | null | undefined;
+  try {
+    const live = _roomModelMeta(c?.model ?? c?.getModel?.());
+    if (live) return live;
+  } catch { /* stale live ctx — try the branch */ }
+  try {
+    const entries = c?.sessionManager?.getBranch?.() ?? [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i] as { type?: unknown; provider?: unknown; modelId?: unknown } | null;
+      if (entry?.type !== "model_change") continue;
+      const provider = typeof entry.provider === "string" ? entry.provider : undefined;
+      const id = typeof entry.modelId === "string" ? entry.modelId : undefined;
+      return _roomModelMeta({ name: provider && id ? _resolveModelName(provider, id) : undefined, provider, id });
+    }
+  } catch { /* missing/stale branch — no known session model */ }
+  return undefined;
+}
+
+/** Cache and publish the display name and identity together, even if only the provider changed. */
+function _setCurrentModel(model: RoomModelMeta | undefined): void {
+  _currentModel = model;
+  if (_myRoomMeta) {
+    _myRoomMeta = {
+      ..._myRoomMeta,
+      model: model?.model,
+      model_provider: model?.model_provider,
+      model_id: model?.model_id,
+    };
+  }
   if (_relay && _myRoomId) {
-    _relay.sendControl({ type: "room_meta_update", room_id: _myRoomId, meta: { model: name } });
+    const frame: RoomMetaUpdateFrame = {
+      type: "room_meta_update",
+      room_id: _myRoomId,
+      meta: model ?? { model: null, model_provider: null, model_id: null },
+    };
+    _relay.sendControl(frame);
   }
 }
 
@@ -435,9 +475,8 @@ function _liveThinkingLevel(): ThinkingLevel | undefined {
 /**
  * The session's live model as a wire record, when the ctx exposes one.
  *
- * `ctx.model` is the only reliable source (`getModel` is not a ctx member in
- * production), so every path that needs the provider/id — not just the display
- * name — must go through here instead of the name-only `_currentModel`.
+ * The history snapshot uses a structured `WireModel`, not the room metadata's
+ * display string. Only the live SDK model provides its capability fields.
  */
 function _liveWireModel(): WireModel | undefined {
   const ctx = (_lastEventCtx ?? _lastCtx) as
@@ -2247,7 +2286,7 @@ export function _setSessionStartedAtForTest(ts: number | null): void {
 
 /** Test-only: reset the cached model name (between tests). */
 export function _setCurrentModelForTest(name: string | undefined): void {
-  _currentModel = name;
+  _currentModel = _roomModelMeta({ name });
 }
 
 /** Test-only: read the active turn id used for plain `cancel` routing. */
@@ -2975,6 +3014,7 @@ async function _attemptReconnect(
   // _relayUrl is stored in canonical http(s):// form — convert at the
   // WS boundary, same as _cmdStart.
   const relay = new RelayClient(toWebSocketUrl(url), edKp);
+  const helloModel = _currentModel;
 
   try {
     // Replay the same room identity from _cmdStart. Without this the relay
@@ -3000,6 +3040,8 @@ async function _attemptReconnect(
 
   _relay = relay;
   _reconnectAttempt = 0;
+  // A selection during auth was cached locally, but could not reach this WS.
+  if (_currentModel !== helloModel) _setCurrentModel(_currentModel);
   logDiag(`[remote-pi] relay WS reconnected`);
 
   relay.on("close", () => _onRelayClose(relay));
@@ -3605,18 +3647,11 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     return undefined;
   });
 
-  // Track active model so the app can show it in the SessionTile (plano 18).
-  // SDK fires model_select on settings load + every user switch. We cache the
-  // friendly name and broadcast a room_meta_update so the relay can fan it
-  // out to subscribed apps without needing a new pair.
+  // Update subscribers and the cached hello on every SDK model switch.
   pi.on("model_select", (event, ctx) => {
-    const m = event?.model as { name?: string; id?: string; contextWindow?: number } | undefined;
-    const modelName = m?.name ?? m?.id;
-    if (!modelName) return;
-    // Cache + fan out. Keeps the cached room_meta fresh so a future reconnect
-    // carries the current model in its hello, and pushes a room_meta_update to
-    // apps already subscribed.
-    _setCurrentModel(modelName);
+    const model = _roomModelMeta(event?.model);
+    if (!model) return;
+    _setCurrentModel(model);
     // The context LIMIT is the model's contextWindow, so a model switch must
     // re-publish the usage row (it was seeded from the previous model at
     // connect, and stays stale otherwise — e.g. llama.cpp → deepseek leaves
@@ -3843,50 +3878,9 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
   // room_meta over the relay (plan/32) below — that's independent of the
   // broker and drives the app's working indicator.
   pi.on("turn_start", (_event, ctx) => {
-    // (Re-)hydrate the friendly model name from the SDK's resolved model and
-    // re-publish it EVERY turn. The connect-time fallback may have seeded the
-    // RAW model id (a .gguf filename) because the host ModelRegistry wasn't
-    // materialised yet at connect: `find()` then returns undefined and we fall
-    // back to the id. A HEADLESS daemon has no `getModel()` until an in-process
-    // setModel (the session file's last `model_change` is the ground truth the
-    // SDK records at session creation and on every switch), and `model_select`
-    // is suppressed when the switch target equals the current model — so a
-    // daemon running its default model otherwise never reports it and a stale
-    // room_meta model survives (the reported "shows Claude Opus 4.7 no matter
-    // how often I re-pick Qwen"). Publishing unconditionally re-syncs any app
-    // whose cached room model drifted; the app dedupes unchanged values.
-    try {
-      // `ctx.model` is the live SDK model. `getModel` is NOT a member of the
-      // ctx handed to handlers (it lives on the runner's internal action
-      // bundle), so the old `getModel()` read always returned undefined in
-      // production and the "live beats session file" branch was dead code.
-      const liveModel = (ctx as Partial<ExtensionContext> & { model?: { name?: string; id?: string } }).model;
-      let name = liveModel?.name ?? liveModel?.id;
-      if (!name) {
-        // Fall back to the session file — but ONLY when the live agent state
-        // is empty: when it is set, it wins (the file's last model_change can
-        // lag a same-process switch that hasn't been flushed to the branch
-        // yet, and a registry-miss resolve would downgrade a friendly name
-        // to a raw id).
-        const sm = (ctx as {
-          sessionManager?: { getBranch?: () => unknown[] } | null;
-        } | null)?.sessionManager;
-        const entries = sm?.getBranch?.();
-        if (Array.isArray(entries)) {
-          for (let i = entries.length - 1; i >= 0; i--) {
-            const e = entries[i] as Record<string, unknown> | null;
-            if (!e || typeof e !== "object") continue;
-            if (e["type"] === "model_change") {
-              const p = e["provider"] as string | undefined;
-              const id = e["modelId"] as string | undefined;
-              if (p && id) name = _resolveModelName(p, id);
-              break; // the LAST model_change is the current selection
-            }
-          }
-        }
-      }
-      if (name) _setCurrentModel(name);
-    } catch { /* defensive — never block a turn on a model lookup */ }
+    // Refresh a lazily resolved default and correct any stale room snapshot.
+    const model = _sessionRoomModel(ctx);
+    if (model) _setCurrentModel(model);
     // Plan/32 Part B: publish working=true as room_meta (raw, no debounce —
     // the debounce lives in the app). Same shape as the model/thinking updates.
     if (_myRoomMeta) _myRoomMeta = { ..._myRoomMeta, working: true };
@@ -3934,7 +3928,7 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
       content: summary,
       timestamp: ts,
       tokensBefore,
-      model: _currentModelName() ?? undefined,
+      model: _currentModel?.model,
     });
     // (1) Live result to every connected owner.
     _broadcastToActive({ type: "compaction", summary, tokens_before: tokensBefore, ts });
@@ -3980,19 +3974,11 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
       _sessionStartedAt = Date.now();
       _resetQueuedItems({ broadcast: false });
     }
-    if (sessionReplaced) {
-      // The replacement may have restored a session that ran a DIFFERENT model,
-      // and the SDK only emits `model_select` when the resolved model differs
-      // from the one already in agent state — so a replacement is a model
-      // boundary the app must hear about explicitly, next to context /
-      // first_message / history below. `ctx.model` is bound to the NEW session.
-      try {
-        const live = (ctx as Partial<ExtensionContext> & { model?: { name?: string; id?: string } }).model;
-        const name = live?.name ?? live?.id;
-        if (name) _setCurrentModel(name);
-        _publishThinking(_liveThinkingLevel());
-      } catch { /* stale ctx — the next turn_start re-publishes */ }
-    }
+    // Startup/reload and session replacement need not emit model_select. Seed
+    // from the fresh ctx before auto-connect (including a daemon's headless hello).
+    const model = _sessionRoomModel(ctx);
+    if (model || (sessionReplaced && _currentModel)) _setCurrentModel(model);
+    if (sessionReplaced) _publishThinking(_liveThinkingLevel());
     // Plan/42: context is per-session. A session replacement (new / fork /
     // switch / reload) starts from a different — possibly empty — branch, so
     // drop the previous session's cached usage + debounce clock and publish
@@ -4146,6 +4132,7 @@ const extension: ExtensionFactory = (pi: ExtensionAPI): void => {
     // (issue #55). session_start re-binds `_lastEventCtx` for the new session.
     _lastCtx = null;
     _lastEventCtx = null;
+    _currentModel = undefined;
     // No bye reason: the process keeps running and the fresh instance re-joins
     // the SAME relay room, so an explicit offline→online flap would be wrong.
     // Revoke producer/Relay/bridge authority while the global node is still
@@ -4667,48 +4654,25 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
   // app pairs on the room the Pi actually announces.
   const roomId = roomIdFor(cwd, sessionName);
 
-  // Seed the current model from the SDK's resolved selection so room_meta
-  // carries it on connect. `model_select` only fires on an explicit set/cycle
-  // (NOT on settings load), so a headless daemon that just runs its default
-  // model never emits it — without this its room_meta would omit the model and
-  // the app shows "unknown". `getModel()` returns the session's resolved model
-  // in every mode (interactive + RPC daemon); turn_start hydrates it later if
-  // the SDK resolves the model lazily.
+  // A headless command ctx may not carry the session's model; session_start
+  // seeds the cache from its live ctx. An unresolved first session can still
+  // announce its configured default until the SDK resolves the actual model.
+  _currentModel = _sessionRoomModel(ctx) ?? _currentModel;
   if (!_currentModel) {
     try {
-      const c = ctx as Partial<ExtensionContext> & {
-        model?: { name?: string; id?: string };
-        getModel?: () => { name?: string; id?: string } | undefined;
-      };
-      // Prefer the live getModel() / ctx.model — populated for an interactive
-      // Pi. For a HEADLESS DAEMON both are undefined at connect: the SDK only
-      // resolves `this.model` lazily at the first turn, and `model_select`
-      // never fires for a default-model session. So fall back to the CONFIGURED
-      // default (defaultProvider/defaultModel in <cwd>/.pi/settings.json) — the
-      // model the daemon will actually use. Without this an idle daemon (never
-      // prompted → no turn) would never report its model and the app shows
-      // "unknown". turn_start still hydrates a later override.
-      const live = c.getModel?.() ?? c.model;
-      if (live) {
-        _currentModel = live.name ?? live.id ?? undefined;
-      } else {
-        const sm = SettingsManager.create(cwd);
-        const provider = sm.getDefaultProvider();
-        const modelId = sm.getDefaultModel();
-        if (modelId) {
-          // Resolve through the model catalog so room_meta carries the
-          // friendly `name` ("Qwen3.8-27B") rather than the raw id (a .gguf
-          // path). `find()` reads whatever the registry loaded at creation
-          // time, so refresh() first: a custom provider whose models.json
-          // entry hadn't been materialised yet left the id in room_meta, and
-          // the app showed it for the whole session.
-          const reg = ensureModelRegistry(
-            _registryCtx(c) as unknown as ActionCtx | null,
-          );
-          try { reg.refresh(); } catch { /* stale ctx — keep the loaded catalog */ }
-          const found = provider ? reg.find(provider, modelId) : undefined;
-          _currentModel = found?.name ?? modelId;
+      const sm = SettingsManager.create(cwd);
+      const provider = sm.getDefaultProvider();
+      const id = sm.getDefaultModel();
+      if (id) {
+        let name: string | undefined;
+        if (provider) {
+          try {
+            const reg = ensureModelRegistry(_registryCtx(ctx) as ActionCtx | null);
+            try { reg.refresh(); } catch { /* keep the loaded catalog */ }
+            name = reg.find(provider, id)?.name;
+          } catch { /* publish the configured identity even if the catalog fails */ }
         }
+        _currentModel = _roomModelMeta({ name, provider, id });
       }
     } catch { /* defensive — never block start on a model lookup */ }
   }
@@ -4727,14 +4691,9 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
     _currentThinking = _pi?.getThinkingLevel() as ThinkingLevel | undefined;
   } catch { /* defensive — never block /remote-pi start on this */ }
 
-  const roomMeta: { name: string; cwd: string; model?: string; thinking?: ThinkingLevel; working?: boolean; context?: { used: number; limit: number }; first_message?: string } = { name: sessionName, cwd };
-  const modelName = _currentModelName();
-  if (modelName) roomMeta.model = modelName;
+  const helloModel = _currentModel;
+  const roomMeta: RoomMeta = { name: sessionName, cwd, ...helloModel };
   if (_currentThinking) roomMeta.thinking = _currentThinking;
-  // Persist so _attemptReconnect can replay the same hello payload — without
-  // this, reconnect issues a bare hello and the relay creates a "default room"
-  // entry that surfaces in the app as a phantom legacy session.
-  _myRoomMeta = roomMeta;
   // Plan/42: announce the session's context usage in the HELLO. The relay
   // room survives a session replacement (same cwd + name), so without an
   // explicit value the room's snapshot keeps serving the PREVIOUS session's
@@ -4743,22 +4702,17 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
   {
     const limit = _resolveContextLimit(ctx);
     if (limit && limit > 0) {
-      const context = { used: _estimateContextUsed(ctx), limit };
-      roomMeta.context = context;
-      _myRoomMeta = { ..._myRoomMeta, context };
+      roomMeta.context = { used: _estimateContextUsed(ctx), limit };
     }
   }
   // Plan/46: the first user message rides in the hello too, so the app's
   // "living" room title is present before the first meta update. Always
   // published — `""` explicitly clears a stale title when the session has no
   // user message yet (fresh session), matching the session-replacement path.
-  // Both the local hello payload (`roomMeta`) and the reconnect-replay copy
-  // (`_myRoomMeta`, re-assigned by the context spread above) must carry it.
-  {
-    const first = firstUserMessageForSession(ctx) ?? "";
-    roomMeta.first_message = first;
-    if (_myRoomMeta) _myRoomMeta = { ..._myRoomMeta, first_message: first };
-  }
+  roomMeta.first_message = firstUserMessageForSession(ctx) ?? "";
+  // Keep the full hello for reconnects. Later updates replace this cached
+  // object so an in-flight hello retains the values it was sent with.
+  _myRoomMeta = roomMeta;
 
   ctx.ui.notify(`[remote-pi] Connecting to relay ${relayUrl} (source: ${source}, room: ${roomId})…`, "info");
 
@@ -4792,6 +4746,7 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
     // (2026-09-22 outage: dead relay for ~18h). Arm the same reconnect state
     // used after a dropped connection so we keep retrying forever.
     _relayUrl = relayUrl;
+    _myRoomId = roomId;
     _state = "started";
     _scheduleReconnect(_relayLifecycleGeneration, relayUrl);
     _emitRelayState();
@@ -4811,6 +4766,7 @@ async function _cmdStart(ctx: Pick<ExtensionContext, "ui" | "cwd">): Promise<voi
   _peerShort = myShort;
   _myRoomId = roomId;
   _state = "started";
+  if (_currentModel !== helloModel) _setCurrentModel(_currentModel);
   // Set _sessionStartedAt ONLY on first /remote-pi start since process boot.
   // Subsequent start cycles (after stop) preserve the original epoch so the
   // app keeps treating it as the same session (and merges new events from
@@ -6435,7 +6391,7 @@ export function _routeClientMessageFrom(
         msg,
         _persistModelDefault,
         (model) => {
-          _setCurrentModel(model.name ?? model.id);
+          _setCurrentModel(_roomModelMeta(model));
           // Switching models clamps the thinking level to the new model's
           // capability. The SDK only announces that when the clamped value
           // differs from the previous one, so publish the read-back here too.
@@ -6769,11 +6725,13 @@ export interface BuiltinCommand {
  * keybinding, but the app already drives the same typed action from its
  * segmented control, so refusing the name would be gratuitous.
  *
- * Scope `all` means the phone can run it in any room — those are exactly the
- * SDK surfaces the app already drives as typed actions (`session_compact`,
- * `session_new`, `model_set`, `thinking_set`). `/clone` and `/export` would
- * work over RPC but produce server-side objects the phone can't act on, and
- * `/quit`, `/login`, `/settings`… are TUI surfaces; all of those are `tui`.
+ * Scope `all` means the phone can run it in any room — those are the SDK
+ * surfaces the app already drives as typed actions (`session_compact`,
+ * `session_new`, `model_set`, `thinking_set`) plus `/reload`, which needs no
+ * RPC round-trip at all: the extension calls its own `ctx.reload()` in
+ * process. `/clone` and `/export` would work over RPC but produce server-side
+ * objects the phone can't act on, and `/quit`, `/login`, `/settings`… are TUI
+ * surfaces; all of those are `tui`.
  */
 export const BUILTIN_COMMANDS: readonly BuiltinCommand[] = [
   { name: "compact", description: "Compact the session context (optional instructions)", scope: "all" },
@@ -6797,7 +6755,7 @@ export const BUILTIN_COMMANDS: readonly BuiltinCommand[] = [
   { name: "login", description: "Configure provider authentication", scope: "tui" },
   { name: "logout", description: "Remove provider authentication", scope: "tui" },
   { name: "resume", description: "Resume a different session", scope: "tui" },
-  { name: "reload", description: "Reload extensions, skills, prompts and themes", scope: "tui" },
+  { name: "reload", description: "Reload extensions, skills, prompts and themes", scope: "all" },
   { name: "quit", description: "Quit Pi", scope: "tui" },
 ];
 
@@ -7160,7 +7118,7 @@ async function _handleCommandInvoke(
         // Publish the switch: the SDK's `model_select` event is suppressed
         // when the target equals the current model, so without this the room's
         // model display never updates on a same-model re-pick.
-        _setCurrentModel(model.name ?? model.id);
+        _setCurrentModel(_roomModelMeta(model));
         // Mirror the typed `model_set` path: the live switch alone reverts on
         // the next restart (see _persistModelDefault).
         _persistModelDefault(model.provider, model.id);
@@ -7181,6 +7139,21 @@ async function _handleCommandInvoke(
         pi.setSessionName(parsed.args);
         trace("ok");
         return done();
+      }
+      case "reload": {
+        // In-process reload: no RPC command needed — the extension ctx the
+        // runner hands us carries `reload()` (wired in both TUI and RPC modes).
+        // The session survives; extensions/skills/prompts/themes are re-read.
+        const ctx = _preferredActionCtx(ctxArg);
+        if (!ctx?.reload) throw new Error("reload unavailable (no active session ctx)");
+        // Ack before tearing down: the reload re-imports this very extension,
+        // and the old sender may not survive the swap intact.
+        trace("ok");
+        done();
+        void ctx
+          .reload()
+          .catch((err: unknown) => logDiag(`[remote-pi] reload failed: ${err instanceof Error ? err.message : String(err)}`));
+        return;
       }
     }
 

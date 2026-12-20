@@ -30,7 +30,8 @@
  *   for integration tests.
  */
 import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import type { ClientMessage, SessionHistoryEvent, ThinkingLevel, WireCommand } from "./protocol/types.js";
+import type { ClientMessage, SessionHistoryEvent, WireCommand } from "./protocol/types.js";
+import { type RoomMeta } from "./transport/relay_client.js";
 import { PlainPeerChannel } from "./transport/peer_channel.js";
 export type RemoteState = "idle" | "started";
 /** Relay connectivity as seen by an RPC client (Cockpit). Derived from
@@ -44,18 +45,7 @@ export type RelayConnectivity = "connected" | "reconnecting" | "disconnected";
  *  transcript entry. Starts with NUL so it can't collide with real user input
  *  and doesn't begin with "/" (which would route to the command parser). */
 export declare const CTRL_PREFIX = "\0remote-pi-ctrl:";
-declare let _myRoomMeta: {
-    name: string;
-    cwd: string;
-    model?: string;
-    thinking?: ThinkingLevel;
-    working?: boolean;
-    context?: {
-        used: number;
-        limit: number;
-    };
-    first_message?: string;
-} | null;
+declare let _myRoomMeta: RoomMeta | null;
 /** Test seam: forget queued images between cases. */
 export declare function _resetPendingToolImagesForTest(): void;
 /** Test seam: land uploads in a temp dir instead of `~/.pi/remote/uploads`. */
@@ -268,11 +258,13 @@ export interface BuiltinCommand {
  * keybinding, but the app already drives the same typed action from its
  * segmented control, so refusing the name would be gratuitous.
  *
- * Scope `all` means the phone can run it in any room — those are exactly the
- * SDK surfaces the app already drives as typed actions (`session_compact`,
- * `session_new`, `model_set`, `thinking_set`). `/clone` and `/export` would
- * work over RPC but produce server-side objects the phone can't act on, and
- * `/quit`, `/login`, `/settings`… are TUI surfaces; all of those are `tui`.
+ * Scope `all` means the phone can run it in any room — those are the SDK
+ * surfaces the app already drives as typed actions (`session_compact`,
+ * `session_new`, `model_set`, `thinking_set`) plus `/reload`, which needs no
+ * RPC round-trip at all: the extension calls its own `ctx.reload()` in
+ * process. `/clone` and `/export` would work over RPC but produce server-side
+ * objects the phone can't act on, and `/quit`, `/login`, `/settings`… are TUI
+ * surfaces; all of those are `tui`.
  */
 export declare const BUILTIN_COMMANDS: readonly BuiltinCommand[];
 /** Hard cap on the shell output we mirror. The relay frame budget is shared

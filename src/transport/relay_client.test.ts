@@ -91,6 +91,30 @@ describe("RelayClient", () => {
     client.close();
   });
 
+  test.each([{}, { model_provider: "custom", model_id: "shared-id" }])(
+    "hello and model updates serialize the display name with optional identity %j",
+    async (identity) => {
+      const client = new RelayClient("ws://localhost:9999", keypair);
+      const model = { model: "Shared name", ...identity };
+      const roomMeta = { name: "demo", cwd: "/demo", ...model };
+      const connected = client.connect({ roomId: "room-1", roomMeta });
+      try {
+        await vi.waitFor(() => expect(currentWs().sent).toHaveLength(1));
+        const ws = currentWs();
+        expect(JSON.parse(ws.sent[0])).toMatchObject({ type: "hello", room_id: "room-1" });
+        expect(JSON.parse(ws.sent[0]).room_meta).toEqual(roomMeta);
+        simulateChallenge(ws);
+        await connected;
+
+        const frame = { type: "room_meta_update", room_id: "room-1", meta: model };
+        client.sendControl(frame);
+        expect(JSON.parse(ws.sent.at(-1)!)).toEqual(frame);
+      } finally {
+        client.close();
+      }
+    },
+  );
+
   test("connect: sends auth with 64-byte Ed25519 signature", async () => {
     const client = new RelayClient("ws://localhost:9999", keypair);
     await connectWithAuth(client);

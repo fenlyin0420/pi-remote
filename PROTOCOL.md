@@ -413,8 +413,17 @@ restart do daemon re-semeia o marcador em vez de perdê-lo.
 
 Os replies (`action_ok` / `models_list`) só confirmam dispatch. Efeitos visíveis chegam pelos canais normais:
 - Compact concluído → `agent_chunk`/`agent_done` no chat
-- Modelo trocado → `room_meta_updated` (campo `model`) broadcast pra todos os owners conectados
+- Modelo trocado → `room_meta_updated` broadcast pra todos os owners conectados
 - Nova sessão → `pair_ok` (ou equivalente) com novo `session_started_at`
+
+No `hello.room_meta` (base do snapshot da sala) e no `room_meta_update.meta`,
+`model` continua sendo o nome de exibição. `model_provider` e `model_id` são
+strings opcionais que, juntas, identificam a entrada do catálogo. O Pi envia
+os três juntos quando disponíveis, mesmo se só o provedor mudar. O relay
+repassa a identidade em `room_announced`, snapshots `rooms` e
+`room_meta_updated`. Um update de modelo sem identidade invalida o par
+anterior; `null` explícito limpa o valor. Sem o par, o app mostra apenas
+o nome, sem inferir o provedor.
 
 ### Por que ações tipadas *e* `/` em vez de só um dos dois
 

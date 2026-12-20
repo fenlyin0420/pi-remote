@@ -278,9 +278,9 @@ describe("BUILTIN_COMMANDS", () => {
     expect(names).toContain("thinking");
   });
 
-  test("the phone-runnable set is exactly the five typed-action names", () => {
+  test("the phone-runnable set is the typed-action names plus /reload", () => {
     const runnable = BUILTIN_COMMANDS.filter((c) => c.scope === "all").map((c) => c.name);
-    expect(runnable.sort()).toEqual(["compact", "model", "name", "new", "thinking"]);
+    expect(runnable.sort()).toEqual(["compact", "model", "name", "new", "reload", "thinking"]);
   });
 
   test("every entry is described (the palette subtitle)", () => {
@@ -334,6 +334,28 @@ describe("list_commands", () => {
 // ── command_invoke: builtins remote-pi implements ─────────────────────────────
 
 describe("command_invoke — implemented builtins", () => {
+  test('/reload calls ctx.reload and acks first', async () => {
+    const pi = makePi();
+    _setPiForTest(pi);
+    const sender = makeSender();
+    const reload = vi.fn(async () => undefined);
+    route({ type: "command_invoke", id: "r1", text: "/reload" }, sender, makeCtx({ reload }));
+    await vi.waitFor(() => expect(sender.sent).toHaveLength(1));
+    expect(sender.last()).toMatchObject({ type: "action_ok", action: "command_invoke" });
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  });
+
+  test('/reload without a live ctx fails honestly', async () => {
+    _setPiForTest(makePi());
+    const sender = makeSender();
+    route({ type: "command_invoke", id: "r2", text: "/reload" }, sender, { abort: () => undefined });
+    await vi.waitFor(() => expect(sender.sent).toHaveLength(1));
+    expect(sender.last()).toMatchObject({
+      type: "action_error",
+      error: "reload unavailable (no active session ctx)",
+    });
+  });
+
   test('/name sets the session name', async () => {
     const pi = makePi();
     _setPiForTest(pi);

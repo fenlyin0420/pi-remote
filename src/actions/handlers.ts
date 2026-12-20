@@ -135,6 +135,10 @@ export interface ActionCtx {
    * disk-backed registry remote-pi can build on its own.
    */
   modelRegistry?: ActionModelRegistry;
+  /** Re-imports extensions/skills/prompts/themes and restarts the session's
+   *  extension layer, keeping the conversation. Present on real ExtensionContext
+   *  objects in both TUI and RPC modes; optional so test fakes may omit it. */
+  reload?: () => Promise<void>;
 }
 
 /**

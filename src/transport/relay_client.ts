@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import WebSocket from "ws";
 import { ed25519Sign } from "../pairing/crypto.js";
 import type { Ed25519Keypair } from "../pairing/crypto.js";
+import type { ThinkingLevel } from "../protocol/types.js";
 
 const AUTH_TIMEOUT_MS = 5_000;
 
@@ -27,19 +28,30 @@ interface HelloMsg {
 interface ChallengeMsg { type: "challenge"; nonce: string }
 interface AuthMsg { type: "auth"; sig: string }
 
-export interface RoomMeta {
+export interface RoomModelMeta {
+  /** Friendly display name; not necessarily unique. */
+  model: string;
+  /** The SDK/catalog identity, when known. */
+  model_provider?: string;
+  model_id?: string;
+}
+
+export interface RoomMeta extends Partial<RoomModelMeta> {
   name: string;
   cwd: string;
-  /** Friendly model name (e.g. "claude-sonnet-4.5"). Optional — pi-ext sends
-   *  when `ExtensionContext.model` is available; relay/app tolerate absence. */
-  model?: string;
+  thinking?: ThinkingLevel;
+  working?: boolean;
+  context?: { used: number; limit: number };
+  first_message?: string;
 }
 
 /** Control frame sent to relay (not routed to app peer). */
 export interface RoomMetaUpdateFrame {
   type: "room_meta_update";
   room_id: string;
-  meta: { model?: string };
+  meta: Omit<RoomMeta, "name" | "cwd" | keyof RoomModelMeta> & {
+    [K in keyof RoomModelMeta]?: string | null;
+  };
 }
 
 export interface ConnectOptions {

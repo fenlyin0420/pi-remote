@@ -1,0 +1,258 @@
+diff --git a/relay/src/handlers/peer.rs b/relay/src/handlers/peer.rs
+index c494d2a..dfbd4e1 100644
+--- a/relay/src/handlers/peer.rs
++++ b/relay/src/handlers/peer.rs
+@@ -16,7 +16,19 @@ use crate::auth::challenge::{
+     HELLO_TIMEOUT_MS, challenge_line, gen_nonce, parse_hello, verify_auth,
+ };
+ use crate::protocol::outer::{OuterEnvelope, parse_line};
+-use crate::rooms::{RoomMeta, RoomMetaPatch};
++use crate::rooms::{RoomMeta, RoomMetaPatch, RoomModelIdentity};
++
++fn model_identity(meta: &serde_json::Map<String, serde_json::Value>) -> Option<RoomModelIdentity> {
++    let provider = meta.get("model_provider")?.as_str()?.trim();
++    let id = meta.get("model_id")?.as_str()?.trim();
++    if provider.is_empty() || id.is_empty() {
++        return None;
++    }
++    Some(RoomModelIdentity {
++        model_provider: provider.to_owned(),
++        model_id: id.to_owned(),
++    })
++}
+ 
+ /// Axum route handler: validates the WebSocket upgrade and hands the upgraded
+ /// socket to `handle_peer`, which owns the connection for its lifetime.
+@@ -132,6 +144,9 @@ async fn handle_peer(socket: WebSocket, peer_addr: SocketAddr, state: AppState)
+             name,
+             cwd,
+             model,
++            model_identity: room_meta_val
++                .and_then(|m| m.as_object())
++                .and_then(model_identity),
+             thinking,
+             working,
+             context,
+@@ -314,6 +329,9 @@ async fn handle_peer(socket: WebSocket, peer_addr: SocketAddr, state: AppState)
+                                         .map(|v| v.as_str().map(String::from));
+                                     let patch = RoomMetaPatch {
+                                         model: model_patch,
++                                        model_identity: meta_obj
++                                            .filter(|m| m.contains_key("model_provider") || m.contains_key("model_id"))
++                                            .map(model_identity),
+                                         thinking: thinking_patch,
+                                         working: working_patch,
+                                         context: context_patch,
+diff --git a/relay/src/peers/registry.rs b/relay/src/peers/registry.rs
+index 65d662f..00fd06b 100644
+--- a/relay/src/peers/registry.rs
++++ b/relay/src/peers/registry.rs
+@@ -287,12 +287,20 @@ impl PeerRegistry {
+         room_id: &str,
+         patch: RoomMetaPatch,
+     ) -> bool {
+-        let (current_model, current_thinking, current_working, current_context, current_first_message) = {
++        let (current_model, current_identity, identity_cleared, current_thinking, current_working, current_context, current_first_message) = {
+             let mut lock = self.senders.lock().unwrap();
+             let key = (peer_id.to_string(), room_id.to_string());
+             match lock.get_mut(&key) {
+                 Some(v) if !v.is_empty() => {
++                    let mut identity_cleared = false;
+                     for (_, meta, _) in v.iter_mut() {
++                        // A legacy name-only model update cannot identify the new model.
++                        if let Some(ref identity) = patch.model_identity {
++                            identity_cleared |= identity.is_none();
++                            meta.model_identity = identity.clone();
++                        } else if patch.model.is_some() {
++                            identity_cleared |= meta.model_identity.take().is_some();
++                        }
+                         if let Some(ref m) = patch.model {
+                             meta.model = m.clone();
+                         }
+@@ -319,6 +327,8 @@ impl PeerRegistry {
+                     let head = v.first().expect("v is non-empty");
+                     (
+                         head.1.model.clone(),
++                        head.1.model_identity.clone(),
++                        identity_cleared,
+                         head.1.thinking.clone(),
+                         head.1.working,
+                         head.1.context.clone(),
+@@ -339,6 +349,15 @@ impl PeerRegistry {
+             let mut meta_obj = serde_json::Map::new();
+             if let Some(m) = &current_model {
+                 meta_obj.insert("model".to_string(), serde_json::Value::String(m.clone()));
++            } else if matches!(patch.model, Some(None)) {
++                meta_obj.insert("model".to_string(), serde_json::Value::Null);
++            }
++            if let Some(identity) = current_identity {
++                meta_obj.insert("model_provider".into(), identity.model_provider.into());
++                meta_obj.insert("model_id".into(), identity.model_id.into());
++            } else if identity_cleared {
++                meta_obj.insert("model_provider".into(), serde_json::Value::Null);
++                meta_obj.insert("model_id".into(), serde_json::Value::Null);
+             }
+             if let Some(t) = &current_thinking {
+                 meta_obj.insert("thinking".to_string(), serde_json::Value::String(t.clone()));
+@@ -429,6 +448,7 @@ mod tests {
+             name: None,
+             cwd: None,
+             model: None,
++            model_identity: None,
+             thinking: None,
+             working: false,
+             context: None,
+@@ -658,6 +678,42 @@ mod tests {
+         v
+     }
+ 
++    #[tokio::test]
++    async fn same_name_model_switch_updates_broadcast_and_snapshot() {
++        use crate::rooms::RoomModelIdentity;
++        let (reg, pi, mut rx_app) = meta_fixture().await;
++        for provider in ["llama-cpp", "strata"] {
++            let patch = RoomMetaPatch {
++                model: Some(Some("Qwen4".into())),
++                model_identity: Some(Some(RoomModelIdentity {
++                    model_provider: provider.into(),
++                    model_id: "qwen4".into(),
++                })),
++                ..Default::default()
++            };
++            assert!(reg.update_room_meta(&pi, "main", patch).await);
++            let update = recv_meta(&mut rx_app);
++            let rooms = serde_json::to_value(reg.rooms_of(&pi)).unwrap();
++            for model in [&update["meta"], &rooms[0]] {
++                assert_eq!(model["model"], "Qwen4");
++                assert_eq!(model["model_provider"], provider);
++                assert_eq!(model["model_id"], "qwen4");
++            }
++        }
++        let legacy = RoomMetaPatch {
++            model: Some(Some("Qwen4".into())),
++            ..Default::default()
++        };
++        assert!(reg.update_room_meta(&pi, "main", legacy).await);
++        let update = recv_meta(&mut rx_app);
++        assert_eq!(
++            update["meta"].get("model_provider"),
++            Some(&serde_json::Value::Null)
++        );
++        let rooms = serde_json::to_value(reg.rooms_of(&pi)).unwrap();
++        assert!(rooms[0].get("model_provider").is_none());
++    }
++
+     /// `working: true` patch broadcasts the post-patch state to subscribers.
+     #[tokio::test]
+     async fn working_true_patch_broadcasts_true() {
+diff --git a/relay/src/rooms.rs b/relay/src/rooms.rs
+index 0f18123..f77226c 100644
+--- a/relay/src/rooms.rs
++++ b/relay/src/rooms.rs
+@@ -12,6 +12,13 @@ pub struct RoomContext {
+     pub limit: u64,
+ }
+ 
++/// Stable model identity, independent of the model's display name.
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct RoomModelIdentity {
++    pub model_provider: String,
++    pub model_id: String,
++}
++
+ /// Metadata about one active Pi room (sub-channel of a peer_id).
+ #[derive(Debug, Clone, serde::Serialize)]
+ pub struct RoomMeta {
+@@ -23,6 +30,8 @@ pub struct RoomMeta {
+     /// Active Claude model for this room (plano 18). None = not reported yet.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub model: Option<String>,
++    #[serde(flatten)]
++    pub model_identity: Option<RoomModelIdentity>,
+     /// Active thinking level for this room (plano 28). Opaque string from the
+     /// Pi's perspective (e.g. `"high"`, `"medium"`, `"none"`) — the relay
+     /// never interprets it. None = not reported yet.
+@@ -58,6 +67,7 @@ pub struct RoomMeta {
+ #[derive(Debug, Default, Clone)]
+ pub struct RoomMetaPatch {
+     pub model: Option<Option<String>>,
++    pub model_identity: Option<Option<RoomModelIdentity>>,
+     pub thinking: Option<Option<String>>,
+     /// `working` is a non-nullable bool, so the patch is a single `Option`:
+     /// `None` = field absent (leave current), `Some(b)` = set to `b`. There is
+@@ -83,6 +93,7 @@ impl RoomMetaPatch {
+     /// `meta: {}`.
+     pub fn is_empty(&self) -> bool {
+         self.model.is_none()
++            && self.model_identity.is_none()
+             && self.thinking.is_none()
+             && self.working.is_none()
+             && self.context.is_none()
+diff --git a/relay/tests/pi_forward_test.rs b/relay/tests/pi_forward_test.rs
+index ddce2a1..92bbf8f 100644
+--- a/relay/tests/pi_forward_test.rs
++++ b/relay/tests/pi_forward_test.rs
+@@ -68,6 +68,7 @@ fn test_room_meta() -> RoomMeta {
+         name: None,
+         cwd: None,
+         model: None,
++        model_identity: None,
+         thinking: None,
+         working: false,
+         context: None,
+diff --git a/relay/tests/rooms_test.rs b/relay/tests/rooms_test.rs
+index 7158bd4..8726744 100644
+--- a/relay/tests/rooms_test.rs
++++ b/relay/tests/rooms_test.rs
+@@ -815,7 +815,7 @@ async fn room_meta_update_with_only_model_preserves_working() {
+ /// included in `room_announced` (flat, top-level, matching the `model`/
+ /// `thinking` shape) and in `rooms_check` snapshots.
+ #[tokio::test]
+-async fn room_announced_and_rooms_check_include_working_from_hello() {
++async fn room_announced_and_rooms_check_include_hello_metadata() {
+     let port = start_relay().await;
+     let sk_pi = random_key();
+     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+@@ -845,6 +845,9 @@ async fn room_announced_and_rooms_check_include_working_from_hello() {
+                 "room_meta": {
+                     "name": "busy-room",
+                     "working": true,
++                    "model": "Qwen4",
++                    "model_provider": "llama-cpp",
++                    "model_id": "qwen4",
+                 },
+             })
+             .to_string(),
+@@ -876,6 +879,23 @@ async fn room_announced_and_rooms_check_include_working_from_hello() {
+     assert_eq!(v["type"], "room_announced", "got: {v}");
+     assert_eq!(v["working"], true, "working flat on room_announced: {v}");
+     assert_eq!(v["name"], "busy-room");
++    assert_eq!(v["model_provider"], "llama-cpp");
++    assert_eq!(v["model_id"], "qwen4");
++
++    ws_pi
++        .send(Message::text(json!({
++            "type": "room_meta_update",
++            "meta": {"model": "Qwen4", "model_provider": "strata", "model_id": "qwen4"},
++        }).to_string()))
++        .await
++        .unwrap();
++    let update = tokio::time::timeout(tokio::time::Duration::from_secs(1), ws_app.next())
++        .await.unwrap().unwrap().unwrap();
++    let update: serde_json::Value = serde_json::from_str(update.to_text().unwrap()).unwrap();
++    assert_eq!(update["type"], "room_meta_updated");
++    assert_eq!(update["meta"]["model"], "Qwen4");
++    assert_eq!(update["meta"]["model_provider"], "strata");
++    assert_eq!(update["meta"]["model_id"], "qwen4");
+ 
+     // rooms_check should also carry working on the per-room object.
+     ws_app
+@@ -893,6 +913,8 @@ async fn room_announced_and_rooms_check_include_working_from_hello() {
+     assert_eq!(s["type"], "rooms");
+     let rooms = s["rooms"].as_array().unwrap();
+     assert_eq!(rooms.len(), 1);
++    assert_eq!(rooms[0]["model_provider"], "strata");
++    assert_eq!(rooms[0]["model_id"], "qwen4");
+     assert_eq!(
+         rooms[0]["working"], true,
+         "working flat on rooms snapshot: {s}"
