@@ -3529,6 +3529,13 @@ const extension = (pi) => {
     // bound to the current session.
     pi.on("session_start", (_event, ctx) => {
         _lastEventCtx = ctx;
+        // A session is idle the moment it starts. Clear any `working: true` the
+        // relay still caches from the PREVIOUS life of this room — a turn that
+        // never reached `turn_end` because the daemon died, was killed, or had the
+        // session replaced under it. No-op before the relay is up (the hello
+        // carries `working: false` from `_cmdStart`); on a replacement it publishes
+        // the correction to every owner.
+        _publishWorking(false);
         // Plan/59 — session-replacement reset. The mirror is append-only by
         // design (it survives stop/start on purpose), so when the SDK replaces
         // the session — `/new`, `/resume`, `/fork` in the TUI, the app's
@@ -4311,7 +4318,14 @@ async function _cmdStart(ctx) {
     }
     catch { /* defensive — never block /remote-pi start on this */ }
     const helloModel = _currentModel;
-    const roomMeta = { name: sessionName, cwd, ...helloModel };
+    // The relay room — and the meta it caches — outlives the daemon process. A
+    // room whose last life ended mid-turn (kill, crash, or a session replacement
+    // before `turn_end`) would keep serving `working: true` to the app forever
+    // after a restart: the tile stuck "working" with nothing running, and a stop
+    // tap that clears the pill only until the next reconnect. A room that has
+    // just (re)started is idle — announce it explicitly, the same way `context`
+    // and `first_message` below are.
+    const roomMeta = { name: sessionName, cwd, working: false, ...helloModel };
     if (_currentThinking)
         roomMeta.thinking = _currentThinking;
     // Plan/42: announce the session's context usage in the HELLO. The relay
@@ -6624,7 +6638,7 @@ function _handleSessionSync(sender, msg) {
     const serverLimit = _getSyncLimit();
     const requested = msg.limit ?? serverLimit;
     const effectiveLimit = Math.min(requested, serverLimit); // server clamps
-    const allEvents = _mapAgentMessagesToEvents(_messageBuffer);
+    const allEvents = _mapAgentMessagesToEvents(_messageBuffer, _resolveModelName, _currentTurnId === null);
     // Delta path: resume from the event the app last saw.
     const resumeAt = msg.since ? _findEventByCursor(allEvents, msg.since) : -1;
     if (resumeAt >= 0) {
@@ -6806,7 +6820,7 @@ function _resetSessionForNew(inReplyTo) {
  * budget as `_handleSessionSync` — the relay rejects oversized envelopes.
  */
 function _broadcastSessionHistoryReplay() {
-    const allEvents = _mapAgentMessagesToEvents(_messageBuffer);
+    const allEvents = _mapAgentMessagesToEvents(_messageBuffer, _resolveModelName, _currentTurnId === null);
     const budget = _getSyncMaxBytes();
     let events = allEvents;
     let bytes = _jsonBytes(events);
@@ -7203,7 +7217,13 @@ function _attachmentMetaFromMessage(m) {
  * a perfect reconstruction of multi-turn ordering when tools interleave.
  * Stable id for user_input is `sync_<timestamp>`.
  */
-export function _mapAgentMessagesToEvents(messages, resolveModel = _resolveModelName) {
+export function _mapAgentMessagesToEvents(messages, resolveModel = _resolveModelName, 
+/**
+ * Close tool calls whose result never landed (see `openToolCalls` below).
+ * Callers pass this only when the daemon is idle — mid-turn, a missing result
+ * is the live tool still running, not an orphan.
+ */
+closeDanglingTools = false) {
     const events = [];
     let lastUserId = null;
     // Per-row model captions. `provider` present → the value
@@ -7224,6 +7244,10 @@ export function _mapAgentMessagesToEvents(messages, resolveModel = _resolveModel
     // survive to the session file — the metadata comes from the custom message
     // instead, so both halves have to be recognised here.
     const toolNameByCallId = new Map();
+    // tool_call ids whose `tool_request` was emitted but whose result never
+    // landed — orphans of a turn that never settled (daemon killed mid-tool,
+    // session replaced before `tool_execution_end`).
+    const openToolCalls = new Map();
     for (const m of messages) {
         const ts = typeof m.timestamp === "number" ? m.timestamp : 0;
         if (m.role === "custom") {
@@ -7335,6 +7359,7 @@ export function _mapAgentMessagesToEvents(messages, resolveModel = _resolveModel
                     toolNameByCallId.set(id, name);
                     if (name === SEND_TO_PHONE_TOOL)
                         continue;
+                    openToolCalls.set(id, ts);
                     events.push({
                         ts,
                         type: "tool_request",
@@ -7361,6 +7386,7 @@ export function _mapAgentMessagesToEvents(messages, resolveModel = _resolveModel
             const text = _stringifyToolResult(m.content);
             const diff = _toolResultDiff(m);
             const tcid = String(m.toolCallId ?? "");
+            openToolCalls.delete(tcid);
             // The attachment card replaces this tool card (live skipped the pair, so
             // the replay must skip it too). A failure still surfaces as a tool_result
             // with the error: there is no card to show when nothing was sent.
@@ -7376,6 +7402,21 @@ export function _mapAgentMessagesToEvents(messages, resolveModel = _resolveModel
                     result: text,
                     ...(diff === undefined ? {} : { diff }),
                 });
+        }
+    }
+    if (closeDanglingTools) {
+        // Replayed as-is, an orphaned tool call renders as a permanently RUNNING
+        // card — the "command still executing" state that survives every restart.
+        // Close each one with an explicit interruption so the card settles. A live
+        // turn is never closed (callers gate on `_currentTurnId === null`), and a
+        // result that lands later patches the card by id anyway.
+        for (const [id, orphanTs] of openToolCalls) {
+            events.push({
+                ts: orphanTs,
+                type: "tool_result",
+                tool_call_id: id,
+                error: "Interrupted before a result was recorded (turn stopped or session restarted)",
+            });
         }
     }
     return events;

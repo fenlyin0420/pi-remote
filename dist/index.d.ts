@@ -309,7 +309,13 @@ export declare function routeClientMessage(msg: ClientMessage, ctx: Pick<Extensi
  * a perfect reconstruction of multi-turn ordering when tools interleave.
  * Stable id for user_input is `sync_<timestamp>`.
  */
-export declare function _mapAgentMessagesToEvents(messages: BufferMsg[], resolveModel?: (provider: string, modelId: string) => string): SessionHistoryEvent[];
+export declare function _mapAgentMessagesToEvents(messages: BufferMsg[], resolveModel?: (provider: string, modelId: string) => string, 
+/**
+ * Close tool calls whose result never landed (see `openToolCalls` below).
+ * Callers pass this only when the daemon is idle — mid-turn, a missing result
+ * is the live tool still running, not an orphan.
+ */
+closeDanglingTools?: boolean): SessionHistoryEvent[];
 /**
  * `remote-pi restart-supervisor` — restarts the `pi-supervisord` PROCESS
  * (not the daemons). The supervisor is a long-running Node process with no
