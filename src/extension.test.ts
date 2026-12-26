@@ -2973,6 +2973,135 @@ describe("user_input mirroring", () => {
   });
 });
 
+// ── bash_cancel on agent-owned bash cards ────────────────────────────────────
+//
+// The phone's stop button lands on two kinds of `bash` card: `bash_exec`
+// children (covered in commands.test.ts) and the agent's own `bash` tool
+// calls. The latter has no per-tool abort in the SDK, so a cancel on a running
+// agent card aborts the current turn instead; a cancel after the card finished
+// stays a no-op ack.
+
+describe("bash_cancel on agent-owned bash cards", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    _knownPeers.length = 0;
+    _addedPeers.length = 0;
+    _removedPeers.length = 0;
+    _consumeCalls.length = 0;
+    _setRelayCalls.length = 0;
+    _savedRelayUrl = null;
+    _tokenStatus = "ok";
+    relayRef.current = null;
+    relayInstances.length = 0;
+    _defaultConnectImpl = async () => undefined;
+    const qr = await import("./pairing/qr.js");
+    (qr.qrSession.consumeToken as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      (token: string) => {
+        _consumeCalls.push(token);
+        return _tokenStatus;
+      },
+    );
+    const stop = captureHandler("remote-pi stop");
+    await stop("", { ui: { notify: vi.fn() }, cwd: "/tmp/remote-pi-bashkill-reset" } as ReturnType<typeof makeMockCtx>);
+  });
+
+  test("stop on a running agent bash card aborts the current turn", async () => {
+    const turnAbort = vi.fn();
+    await _pairForTestWithCtx("owner-bashkill", {
+      ui: { notify: vi.fn() },
+      cwd: "/tmp/remote-pi-bashkill",
+    });
+    captureEventHandler("session_start")(
+      { type: "session_start" },
+      { abort: turnAbort, compact: vi.fn() } as never,
+    );
+
+    captureEventHandler("tool_execution_start")({
+      type: "tool_execution_start",
+      toolCallId: "tc_bash_live",
+      toolName: "bash",
+      args: { command: "for i in 1 2 3; do sleep 10; done" },
+    });
+
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: "owner-bashkill",
+      ct: Buffer.from(JSON.stringify({
+        type: "bash_cancel", id: "bc-1", tool_call_id: "tc_bash_live",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+
+    expect(turnAbort).toHaveBeenCalledTimes(1);
+    const sent = relayRef.current!.send.mock.calls
+      .slice(sendsBefore)
+      .map((c) => c[0] as string)
+      .map(decodeSentCt)
+      .filter((d) => d.peer === "owner-bashkill");
+    expect(
+      sent.filter(
+        (d) => d.inner.type === "action_ok"
+          && (d.inner as { action?: string }).action === "bash_cancel"
+          && (d.inner as { in_reply_to?: string }).in_reply_to === "bc-1",
+      ),
+    ).toHaveLength(1);
+  });
+
+  test("stop after the agent card finished is a no-op ack — turn untouched", async () => {
+    const turnAbort = vi.fn();
+    await _pairForTestWithCtx("owner-bashkill-done", {
+      ui: { notify: vi.fn() },
+      cwd: "/tmp/remote-pi-bashkill-done",
+    });
+    captureEventHandler("session_start")(
+      { type: "session_start" },
+      { abort: turnAbort, compact: vi.fn() } as never,
+    );
+
+    const onToolStart = captureEventHandler("tool_execution_start");
+    const onToolEnd = captureEventHandler("tool_execution_end");
+    onToolStart({
+      type: "tool_execution_start",
+      toolCallId: "tc_bash_done",
+      toolName: "bash",
+      args: { command: "ls" },
+    });
+    onToolEnd(
+      {
+        type: "tool_execution_end",
+        toolCallId: "tc_bash_done",
+        toolName: "bash",
+        result: { content: [] },
+        isError: false,
+      },
+      { abort: turnAbort, compact: vi.fn() } as never,
+    );
+
+    const sendsBefore = relayRef.current!.send.mock.calls.length;
+    relayRef.current!.emit("message", JSON.stringify({
+      peer: "owner-bashkill-done",
+      ct: Buffer.from(JSON.stringify({
+        type: "bash_cancel", id: "bc-2", tool_call_id: "tc_bash_done",
+      })).toString("base64"),
+    }));
+    await new Promise<void>((r) => setImmediate(r));
+
+    expect(turnAbort).not.toHaveBeenCalled();
+    const sent = relayRef.current!.send.mock.calls
+      .slice(sendsBefore)
+      .map((c) => c[0] as string)
+      .map(decodeSentCt)
+      .filter((d) => d.peer === "owner-bashkill-done");
+    expect(
+      sent.filter(
+        (d) => d.inner.type === "action_ok"
+          && (d.inner as { action?: string }).action === "bash_cancel"
+          && (d.inner as { in_reply_to?: string }).in_reply_to === "bc-2",
+      ),
+    ).toHaveLength(1);
+  });
+});
+
 // ── tool visibility (tool_execution_start → tool_request) ─────────────────────
 
 describe("tool visibility", () => {

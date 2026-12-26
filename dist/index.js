@@ -3296,6 +3296,11 @@ const extension = (pi) => {
     pi.on("tool_execution_start", (event) => {
         // Streamed text belongs before the tool card that follows it.
         _flushStreamDeltas();
+        // A running agent `bash` card can be stopped from the phone
+        // (`bash_cancel` → abort the run). Register before the peer check so a
+        // room that pairs mid-run still has the id on file.
+        if (event.toolName === "bash")
+            _runningAgentTools.add(event.toolCallId);
         if (!_anyPeerActive())
             return;
         // `send_to_phone` renders as an attachment card, not a tool card — the
@@ -3332,6 +3337,7 @@ const extension = (pi) => {
         });
     });
     pi.on("tool_execution_end", (event, ctx) => {
+        _runningAgentTools.delete(event.toolCallId);
         // Plan/42: refresh the context usage after every tool result lands, so
         // the app's context row tracks a long turn instead of jumping only at
         // turn_end (debounced to at most once per 3 s). Runs before the peer
@@ -5687,7 +5693,7 @@ export function _routeClientMessageFrom(sender, msg, ctx) {
         return;
     }
     if (msg.type === "bash_cancel") {
-        _handleBashCancel(sender, msg);
+        _handleBashCancel(sender, msg, ctx);
         return;
     }
     if (msg.type === "list_commands") {
@@ -6204,6 +6210,13 @@ export const BASH_OUTPUT_MAX_CHARS = 64_000;
  *  `killed: true`, which flows through the normal result path (tool card,
  *  message buffer, model context) instead of a special cancel outcome. */
 const _runningBash = new Map();
+/** Agent-owned tool calls currently executing (registered at
+ *  `tool_execution_start`), by tool call id. The phone's stop button on an
+ *  agent `bash` card sends `bash_cancel`, but the SDK exposes no per-tool
+ *  abort — the only kill path is aborting the active run, which also ends the
+ *  turn. This registry lets the handler tell "a running agent card" (abort the
+ *  run) from "already finished / never existed" (no-op ack). */
+const _runningAgentTools = new Set();
 /** Splits "/name some args" into its parts. Null when the text isn't a slash
  *  command, is a bare "/", or carries no name at all. Exported for tests. */
 export function _splitSlashCommand(text) {
@@ -6452,14 +6465,24 @@ async function _handleBashExec(sender, msg, ctx) {
     }
 }
 /**
- * `bash_cancel` — the phone's stop button on a running `bash` card. Aborts the
- * child process; `pi.exec` then resolves with `killed: true` and the normal
- * result path reports it on the card (`[killed]` + whatever it printed before
- * dying). Unknown id → the command already finished (or never started): a
- * no-op ack, since a late tap on a done card must not surface an error.
+ * `bash_cancel` — the phone's stop button on a running `bash` card. Two kinds
+ *  of card carry the button: a `bash_exec` child (the phone's `!cmd`) is killed
+ *  directly, and `pi.exec` resolves with `killed: true` so the normal result
+ *  path reports it (`[killed]` + whatever it printed before dying). An
+ *  agent-owned `bash` tool call has no per-tool abort in the SDK, so the kill
+ *  path is aborting the active run — the tool's signal tears down the child
+ *  process tree and the turn ends as aborted. Unknown id → the command already
+ *  finished (or never started): a no-op ack, since a late tap on a done card
+ *  must not surface an error.
  */
-function _handleBashCancel(sender, msg) {
-    _runningBash.get(msg.tool_call_id)?.abort();
+function _handleBashCancel(sender, msg, ctx) {
+    const child = _runningBash.get(msg.tool_call_id);
+    if (child) {
+        child.abort();
+    }
+    else if (_runningAgentTools.has(msg.tool_call_id)) {
+        _abortCurrentTurn(ctx);
+    }
     sender.send({ type: "action_ok", in_reply_to: msg.id, action: "bash_cancel" });
 }
 /**
