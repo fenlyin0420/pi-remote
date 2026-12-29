@@ -493,7 +493,7 @@ real name to the peer.
 
 All commands above work both as Pi slash commands (interactive) and as
 shell-level `remote-pi <subcommand>` when the package is installed
-globally (`npm install -g remote-pi`).
+globally (`npm install -g @fenlyin/pi-remote`).
 
 ### Scheduled prompts (`cron`)
 
